@@ -54,15 +54,15 @@ def export_inbox(page_id: str, out: Path, key: str | None = None) -> int:
 
 
 def markdown_to_html(md: str, title: str) -> str:
+    """A clean HTML fragment (no <html>/<style>, no class or style attributes), so root opens the page in its editor
+    with live editing, comments and suggestions. `title` is kept for callers; root shows the page title itself."""
     if shutil.which("pandoc"):
-        body = subprocess.run(["pandoc", "-f", "gfm", "-t", "html5"], input=md, capture_output=True, text=True,
+        body = subprocess.run(["pandoc", "-f", "gfm", "-t", "html5", "--no-highlight"], input=md, capture_output=True, text=True,
                               timeout=60).stdout
     else:
         body = f"<pre>{html.escape(md)}</pre>"
-    return (f"<!doctype html><html><head><meta charset=utf-8><title>{html.escape(title)}</title><style>"
-            "body{font:15px/1.55 -apple-system,Helvetica,Arial,sans-serif;max-width:900px;margin:30px auto;padding:0 20px}"
-            "pre,code{background:#f4f4f2;border-radius:3px}pre{padding:10px;overflow:auto}</style></head>"
-            f"<body>{body}</body></html>")
+    body = re.sub(r"<colgroup>.*?</colgroup>", "", body, flags=re.S)
+    return re.sub(r'\s(?:class|style)="[^"]*"', "", body).strip()
 
 
 def root_poster(parent_id: str, actor: str, key: str | None = None):
