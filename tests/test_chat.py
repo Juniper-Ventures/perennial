@@ -229,7 +229,7 @@ def test_reset_time_is_the_next_such_clock_time_in_its_zone():
 
 def test_comment_job_prompt_has_page_and_comment_and_runs_in_comments_dir(tmp_path):
     clock = Clock()
-    body = "<p>Fund II memo</p>" + "x" * (PAGE_LIMIT + 5000)
+    body = "<h2>Plan</h2><p>Fund II memo</p>"
     job = {"id": "j2", "kind": "comment", "page_id": "p9", "comment_id": "c1", "thread_id": None,
            "prompt": "@odin add a risks section", "claude_session": None, "history": [],
            "page": {"id": "p9", "title": "Fund II", "content": body}}
@@ -240,10 +240,35 @@ def test_comment_job_prompt_has_page_and_comment_and_runs_in_comments_dir(tmp_pa
     assert call["cwd"] == tmp_path / "chat" / "comments"
     p = call["stdin"]
     assert "Fund II" in p and "<p>Fund II memo</p>" in p and "@odin add a risks section" in p
-    assert "root_update_page" in p and "p9" in p and "1-3 sentence" in p
-    assert len(p) < PAGE_LIMIT + 3000  # the page is truncated, and the agent is told to fetch it in full first
-    assert "root_read_page before you call root_update_page" in p
+    assert "root_edit_page" in p and "p9" in p and "1-3 sentence" in p
     assert client.done_calls[0]["content"] == "Added a risks section."
+
+
+def test_large_page_comes_as_outline_with_section_tools():
+    big = ("<h2>Pitch drafts</h2><p>" + "a" * 20000 + "</p><h3>Week 1</h3><p>b</p>"
+           "<h2>All shows</h2><p>" + "c" * (PAGE_LIMIT + 1000) + "</p><h2>First assignment and sequencing</h2><p>Nick: TBPN</p>")
+    p = build_prompt({"kind": "comment", "prompt": "@odin update", "page": {"id": "p9", "title": "Pods", "content": big}},
+                     resume=False)
+    assert "is large" in p and "c" * 100 not in p and "Nick: TBPN" not in p  # no page text, only the outline
+    assert "- Pitch drafts (" in p and "  - Week 1 (" in p and "- First assignment and sequencing (" in p
+    assert "section=<heading>" in p and "root_edit_page" in p and "Never send the whole page" in p
+    assert len(p) < 3000
+
+
+def test_comment_job_has_its_thread_with_the_trigger_marked():
+    comments = [{"id": "c0", "author": "Nick Fitz", "body": "@esben I updated who pitches. Update the section below.",
+                 "quote": "Who pitches", "current": False},
+                {"id": "c1", "author": "Esben Kran", "body": "@odin update this as per Nick's comment", "current": False},
+                {"id": "c2", "author": "Odin", "body": "I could not read the section.", "current": False},
+                {"id": "c3", "author": "Esben Kran", "body": "@odin try again", "current": True}]
+    p = build_prompt({"kind": "comment", "prompt": "@odin try again", "page": {"id": "p9", "title": "Pods",
+                      "content": "<p>x</p>"}, "comments": comments}, resume=False)
+    thread = p[p.index("THREAD-"):p.index("The owner's comment")]
+    assert thread.index("Nick Fitz") < thread.index("as per Nick's comment") < thread.index("could not read")
+    assert "-> Esben Kran: @odin try again" in thread and "[on the text: \"Who pitches\"]" in thread
+    lone = build_prompt({"kind": "comment", "prompt": "@odin hi", "page": None,
+                         "comments": [{"author": "Esben Kran", "body": "@odin hi", "current": True}]}, resume=False)
+    assert "THREAD-" not in lone  # a thread of one adds nothing
 
 
 def test_chat_job_with_page_includes_page_as_context(tmp_path):

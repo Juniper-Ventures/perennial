@@ -21,12 +21,18 @@ CFG="$AHOME/.perennial"
 ENVF="$CFG/chat.env"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 LABEL="ai.perennial.chat.$OWNER"
+ROOT_MCP_SRC="${ROOT_MCP_SRC:-/Users/${SUDO_USER:-$USER}/juniper-root-mcp}"
 id "$AGENT" >/dev/null 2>&1 || { echo "No user $AGENT. Run setup-chat-agent.sh first."; exit 1; }
 [ -f "$ENVF" ] || { echo "No $ENVF. Run setup-chat-agent.sh first."; exit 1; }
 
-# 1. Code.
+# 1. Code: this checkout and the root MCP server (the agent cannot read the admin's home).
 rsync -a --delete --exclude .venv --exclude __pycache__ --exclude .pytest_cache "$REPO/" "$AHOME/perennial/"
-chown -R "$AGENT":staff "$AHOME/perennial"
+if [ -f "$ROOT_MCP_SRC/server.js" ] && [ -d "$ROOT_MCP_SRC/node_modules" ]; then
+  rsync -a --delete --exclude '*.bak-*' "$ROOT_MCP_SRC/" "$AHOME/root-mcp/"
+else
+  echo "No root MCP server with node_modules at $ROOT_MCP_SRC; the agent keeps its copy."
+fi
+chown -R "$AGENT":staff "$AHOME/perennial" "$AHOME/root-mcp"
 sudo -u "$AGENT" -H bash -lc 'cd ~/perennial && ~/.local/bin/uv sync --no-dev -q'
 
 # 2. Tokens: keep the agent's own token first, then add the file's tokens in their order.
