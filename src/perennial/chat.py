@@ -464,6 +464,74 @@ def log_line(message: str) -> None:
         print(f"{stamp} {' '.join(str(message).split())}", flush=True)
 
 
+
+# A Claude subscription that hit its limit ("You've hit your weekly limit · resets 12pm (America/Los_Angeles)").
+QUOTA_RE = re.compile(r"hit your (?:weekly |session |daily |5-hour |opus )?limit|usage limit reached|out of (?:extra )?usage",
+                      re.I)
+RESET_RE = re.compile(r"resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([A-Za-z_]+/[A-Za-z_]+)\))?", re.I)
+QUOTA_FALLBACK_S = 5 * 3600  # when the message gives no reset time
+
+
+def reset_at(text: str, now: float) -> float:
+    """Epoch seconds of the reset time in a limit message (the next such clock time in its time zone), else now + 5 h."""
+    m = RESET_RE.search(text or "")
+    if not m:
+        return now + QUOTA_FALLBACK_S
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    try:
+        tz = ZoneInfo(m.group(4) or "America/Los_Angeles")
+    except Exception:
+        tz = ZoneInfo("America/Los_Angeles")
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    cur = datetime.fromtimestamp(now, tz)
+    at = cur.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    if at <= cur:
+        at += timedelta(days=1)
+    return at.timestamp()
+
+
+class Tokens:
+    """The Claude subscription tokens in the host's environment, in failover order: CLAUDE_CODE_OAUTH_TOKEN, then
+    CLAUDE_CODE_OAUTH_TOKEN_ALT, then CLAUDE_CODE_OAUTH_TOKEN_<N> by N. A token that hit its limit is skipped until
+    the reset time the limit message gives. With no tokens in the environment, pick() is None and Claude Code uses
+    its own login."""
+
+    def __init__(self, env=None, clock: Callable[[], float] = time.time):
+        env = os.environ if env is None else env
+        extra = sorted((k for k in env if re.fullmatch(r"CLAUDE_CODE_OAUTH_TOKEN_\d+", k)),
+                       key=lambda k: int(k.rsplit("_", 1)[1]))
+        self.tokens: list[str] = []
+        for name in ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_ALT", *extra]:
+            value = (env.get(name) or "").strip()
+            if value and value not in self.tokens:
+                self.tokens.append(value)
+        self.until: dict[str, float] = {}
+        self.clock = clock
+        self._lock = threading.Lock()
+
+    def pick(self) -> str | None:
+        """The first token that is not at its limit; when all are, the one that resets first."""
+        with self._lock:
+            now = self.clock()
+            free = [t for t in self.tokens if self.until.get(t, 0) <= now]
+            if free:
+                return free[0]
+            return min(self.tokens, key=lambda t: self.until[t]) if self.tokens else None
+
+    def exhaust(self, token: str | None, text: str) -> None:
+        if token:
+            with self._lock:
+                self.until[token] = reset_at(text, self.clock())
+
+    def available(self, token: str | None) -> bool:
+        with self._lock:
+            return bool(token) and self.until.get(token, 0) <= self.clock()
+
+    def label(self, token: str | None) -> str:
+        return f"account {self.tokens.index(token) + 1} of {len(self.tokens)}" if token in self.tokens else "login"
+
+
 class LiveJob:
     """A job this host has claimed and is working on."""
 
@@ -477,14 +545,16 @@ class LiveJob:
         self.superseded = False
         self.lock = threading.Lock()
         self.last_at, self.last_state = now, ("", [])  # when progress was last sent, and what
+        self.token: str | None = None  # the Claude subscription token of the current run
 
 
 class ChatHost:
     def __init__(self, cfg: ChatConfig, client, runner: StreamRunner = run_streaming,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-                 log: Callable[[str], None] = log_line):
+                 log: Callable[[str], None] = log_line, tokens: Tokens | None = None):
         self.cfg, self.client, self.runner = cfg, client, runner
         self.clock, self.sleep, self.log = clock, sleep, log
+        self.tokens = tokens if tokens is not None else Tokens()
         self.heartbeat_s = HEARTBEAT_S
         self._live: dict[str, LiveJob] = {}
         self._lanes: dict[str, threading.Lock] = {}
@@ -553,9 +623,29 @@ class ChatHost:
                 self._post(live)
 
         job = live.job
+        live.token = self.tokens.pick()
+        if live.token:  # claude -p reads the subscription from here; run_streaming passes os.environ on
+            os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = live.token
         res = self.runner(self.command(session, job.get("kind") or "chat"), build_prompt(job, resume=bool(session)),
                           cwd, on_line, self.cfg.timeout_s, stop=live.cancel)
         turn.returncode, turn.stderr, turn.cancelled = res.returncode, res.stderr, live.cancel.is_set()
+        return turn
+
+    def _over_limit(self, turn: Turn) -> bool:
+        return not turn.ok and not turn.cancelled and bool(QUOTA_RE.search(turn.error))
+
+    def _failover(self, live: LiveJob, session: str | None, cwd: Path, turn: Turn) -> Turn:
+        """A run that hit the subscription's limit runs again on the next account that is not at its limit."""
+        while self._over_limit(turn):
+            used = live.token
+            self.tokens.exhaust(used, turn.error)
+            nxt = self.tokens.pick()
+            if not self.tokens.available(nxt):
+                self.log(f"job {live.job['id']}: every Claude account is at its limit")
+                break
+            self.log(f"job {live.job['id']}: {self.tokens.label(used)} is at its limit; "
+                     f"trying {self.tokens.label(nxt)}")
+            turn = self._run(live, session, cwd)
         return turn
 
     def _answer(self, live: LiveJob) -> tuple[str, str | None, str | None] | None:
@@ -567,10 +657,10 @@ class ChatHost:
         cwd.mkdir(parents=True, exist_ok=True)
         session = job.get("claude_session") or None
         try:
-            turn = self._run(live, session, cwd)
-            if session and not turn.ok and not turn.cancelled and turn.unknown_session:
+            turn = self._failover(live, session, cwd, self._run(live, session, cwd))
+            if session and not turn.ok and not turn.cancelled and not self._over_limit(turn) and turn.unknown_session:
                 self.log(f"job {job['id']}: session {session} not found here, starting a new one with the transcript")
-                turn = self._run(live, None, cwd)
+                turn = self._failover(live, None, cwd, self._run(live, None, cwd))
         except Exception as e:
             return "", None, f"chat host error: {e}"[:2000]
         if turn.cancelled:  # root already finished the job (or gave it to another attempt); a done would get a 409

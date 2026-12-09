@@ -80,9 +80,10 @@ def think():
 
 
 
-def host(tmp_path, client, runner, clock):
+def host(tmp_path, client, runner, clock, tokens=None):
     cfg = ChatConfig(agent_name="Odin", model="haiku", workdir=tmp_path / "chat", mcp_config=tmp_path / "mcp.json")
-    return ChatHost(cfg, client, runner=runner, clock=clock, sleep=lambda s: None, log=lambda s: None)
+    return ChatHost(cfg, client, runner=runner, clock=clock, sleep=lambda s: None, log=lambda s: None,
+                    tokens=tokens if tokens is not None else chat.Tokens(env={}))
 
 
 def chat_job(**kw):
@@ -165,6 +166,65 @@ def test_error_result_with_zero_exit_is_reported_as_error(tmp_path):
     client = FakeClient([chat_job()])
     host(tmp_path, client, runner, clock).run_once()
     assert "Credit balance is too low" in client.done_calls[0]["error"]
+
+
+WEEKLY = "You've hit your weekly limit · resets 12pm (America/Los_Angeles)"
+
+
+class TokenRunner(FakeRunner):
+    """A FakeRunner that also records which subscription token each run had."""
+
+    def __call__(self, cmd, stdin, cwd, on_line, timeout_s, stop=None):
+        self.calls.append({"token": chat.os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")})
+        events, rc, stderr = self.scripts.pop(0)
+        for t, ev in events:
+            on_line(json.dumps(ev) + "\n")
+        return ProcResult(rc, stderr)
+
+
+def three_tokens(now=1_796_800_000.0):
+    return chat.Tokens(env={"CLAUDE_CODE_OAUTH_TOKEN": "t-main", "CLAUDE_CODE_OAUTH_TOKEN_ALT": "t-alt",
+                            "CLAUDE_CODE_OAUTH_TOKEN_3": "t-3"}, clock=lambda: now)
+
+
+def test_weekly_limit_runs_again_on_the_next_account_and_skips_the_spent_one_later(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "t-main")
+    limit = ([(0, result(WEEKLY, "s-1", is_error=True, turns=0))], 1, "")
+    ok = ([(0, init("s-2")), (1, result("pong", "s-2"))], 0, "")
+    runner, tokens = TokenRunner(Clock(), limit, ok, ok), three_tokens()
+    client = FakeClient([chat_job(), chat_job(id="j2")])
+    h = host(tmp_path, client, runner, Clock(), tokens=tokens)
+    h.run_once()
+    h.run_once()
+    assert [c["token"] for c in runner.calls] == ["t-main", "t-alt", "t-alt"]
+    assert [d["error"] for d in client.done_calls] == [None, None]
+    assert client.done_calls[0]["content"] == "pong"
+
+
+def test_every_account_at_its_limit_reports_the_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "t-main")
+    limit = ([(0, result(WEEKLY, "s-1", is_error=True, turns=0))], 1, "")
+    runner = TokenRunner(Clock(), limit, limit, limit)
+    client = FakeClient([chat_job(claude_session="s-1")])
+    host(tmp_path, client, runner, Clock(), tokens=three_tokens()).run_once()
+    assert [c["token"] for c in runner.calls] == ["t-main", "t-alt", "t-3"]  # no extra unknown-session rerun
+    assert "weekly limit" in client.done_calls[0]["error"]
+
+
+def test_reset_time_is_the_next_such_clock_time_in_its_zone():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    la = ZoneInfo("America/Los_Angeles")
+    now = datetime(2026, 12, 9, 0, 17, tzinfo=la).timestamp()
+    assert chat.reset_at(WEEKLY, now) == datetime(2026, 12, 9, 12, 0, tzinfo=la).timestamp()
+    late = datetime(2026, 12, 9, 13, 0, tzinfo=la).timestamp()
+    assert chat.reset_at(WEEKLY, late) == datetime(2026, 12, 10, 12, 0, tzinfo=la).timestamp()
+    assert chat.reset_at("rate limited", now) == now + chat.QUOTA_FALLBACK_S
+    tokens = three_tokens(now)
+    tokens.exhaust("t-main", WEEKLY)
+    assert tokens.pick() == "t-alt"
+    tokens.clock = lambda: datetime(2026, 12, 9, 12, 1, tzinfo=la).timestamp()
+    assert tokens.pick() == "t-main"
 
 
 def test_comment_job_prompt_has_page_and_comment_and_runs_in_comments_dir(tmp_path):
